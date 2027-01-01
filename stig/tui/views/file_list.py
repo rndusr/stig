@@ -112,22 +112,29 @@ class FileTreeDecorator(ArrowTree):
 
     @lru_cache(maxsize=1024)
     def decorate(self, pos, data, is_first=True):
-        # We can use the tree position as table ID
-        self._table.register(pos)
-        row = self._table.get_row(pos)
+        decorate = super().decorate
 
-        # We use parent's decorate() method to give the name column a tree
-        # structure.  But we also need the original update() method so we can
-        # apply new data to the widget.  This is dirty but it works.
-        if row.exists('name'):
-            update_method = row.name.update
-            decowidget = super().decorate(pos, row.name, is_first=is_first)
-            decowidget.update = update_method
-            row.replace('name', decowidget)
+        def make_cells():
+            # We can use the tree position as table ID.  There may already be a
+            # row with the same ID from a previous tree or if this widget was
+            # dropped from the cache.
+            self._table.remove(pos)
+            row = self._table.get_row(pos)
+
+            # We use parent's decorate() method to give the name column a tree
+            # structure.  But we also need the original update() method so we can
+            # apply new data to the widget.  This is dirty but it works.
+            if row.exists('name'):
+                update_method = row.name.update
+                decowidget = decorate(pos, row.name, is_first=is_first)
+                decowidget.update = update_method
+                row.replace('name', decowidget)
+
+            return row
 
         # Wrap the whole row in a FileItemWidget with keymapping.  This also
         # applies all the other values besides the name (size, progress, etc).
-        file_widget = self._filewidgetcls(data, row)
+        file_widget = self._filewidgetcls(data, make_cells)
         self._widgets[data['id']] = file_widget
         return file_widget
 

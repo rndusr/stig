@@ -10,6 +10,7 @@
 # http://www.gnu.org/licenses/gpl-3.0.txt
 
 import collections
+import functools
 import operator
 
 import urwid
@@ -113,8 +114,15 @@ class CellWidgetBase(urwid.WidgetWrap):
             cls.header.base_widget.right = str(right)
 
 
-class ItemWidgetBase(urwid.WidgetWrap):
-    """Base class for items in Torrent/File/Peer/... lists"""
+class ItemWidgetBase(urwid.delegate_to_widget_mixin('_row')):
+    """
+    Base class for items in Torrent/File/Peer/... lists
+
+    Lists can have thousands of items, but only a few of them fit on the screen.
+    Creating and updating cell widgets is expensive, so we don't do that until
+    urwid wants to know something about the actual widget, which only happens if
+    it is (about to become) visible.
+    """
 
     # Derived classes must set these class attributes; lists with unfocusable
     # items (e.g. peer lists) don't have to set palette_focused and
@@ -123,28 +131,55 @@ class ItemWidgetBase(urwid.WidgetWrap):
     palette_unfocused = NotImplemented
     palette_focused   = NotImplemented
 
-    def __init__(self, data, cells):
-        self._data = data    # Info of torrent/tracker/file/peer/... as mapping
-        self._cells = cells  # Group instance that combines widgets horizontally
-
-        # Create focusable or unfocusable item widget
-        if self.columns_focus_map is not NotImplemented:
-            item_widget = urwid.AttrMap(
-                urwid.AttrMap(cells, attr_map=None, focus_map=self.columns_focus_map),
-                self.palette_unfocused, self.palette_focused
-            )
-        else:
-            item_widget = urwid.AttrMap(cells, self.palette_unfocused)
-        urwid.WidgetWrap.__init__(self, item_widget)
-
-        # Initialize cell widgets
-        self.update(data)
+    def __init__(self, data, make_cells):
+        """
+        data: Info of torrent/tracker/file/peer/... as mapping
+        make_cells: Callable that returns a Group instance that combines cell
+                    widgets horizontally
+        """
+        super().__init__()
+        self._data = data
+        self._make_cells = make_cells
+        self._cells_widget = None
+        self._row_widget = None
+        self._is_outdated = True
+        self._is_marked = False
 
     def update(self, data):
-        for widget in self._cells.widgets:
-            if hasattr(widget, 'update'):
-                widget.update(data)
         self._data = data
+        self._is_outdated = True
+        # Drop cached canvas so urwid asks for the updated widget
+        self._invalidate()
+
+    @property
+    def _cells(self):
+        """Group of up-to-date cell widgets"""
+        if self._cells_widget is None:
+            self._cells_widget = self._make_cells()
+
+        if self._is_outdated:
+            self._is_outdated = False
+            for widget in self._cells_widget.widgets:
+                if hasattr(widget, 'update'):
+                    widget.update(self._data)
+            self._update_marked_cell()
+
+        return self._cells_widget
+
+    @property
+    def _row(self):
+        """The actual widget that is displayed"""
+        cells = self._cells
+        if self._row_widget is None:
+            # Create focusable or unfocusable item widget
+            if self.columns_focus_map is not NotImplemented:
+                self._row_widget = urwid.AttrMap(
+                    urwid.AttrMap(cells, attr_map=None, focus_map=self.columns_focus_map),
+                    self.palette_unfocused, self.palette_focused
+                )
+            else:
+                self._row_widget = urwid.AttrMap(cells, self.palette_unfocused)
+        return self._row_widget
 
     @property
     def id(self):
@@ -159,15 +194,17 @@ class ItemWidgetBase(urwid.WidgetWrap):
     @property
     def is_marked(self):
         """Whether this item has been marked by the user"""
-        if self._cells.exists('marked'):
-            return self._cells.marked.is_marked
-        else:
-            return False
+        return self._is_marked
 
     @is_marked.setter
     def is_marked(self, is_marked):
-        if self._cells.exists('marked'):
-            self._cells.marked.is_marked = bool(is_marked)
+        self._is_marked = bool(is_marked)
+        if self._cells_widget is not None:
+            self._update_marked_cell()
+
+    def _update_marked_cell(self):
+        if self._cells_widget.exists('marked'):
+            self._cells_widget.marked.is_marked = self._is_marked
 
 
 class ListWidgetBase(urwid.WidgetWrap):
@@ -288,8 +325,7 @@ class ListWidgetBase(urwid.WidgetWrap):
             if id in items:
                 items[id].update(data)
             else:
-                self._table.register(id)
-                items[id] = self._ListItemClass(data, self._table.get_row(id))
+                items[id] = self._ListItemClass(data, functools.partial(self._table.get_row, id))
 
     def _arrange_items(self):
         """Filter and sort item widgets"""
@@ -406,6 +442,10 @@ class ListWidgetBase(urwid.WidgetWrap):
     @columns.setter
     def columns(self, columns):
         self._table.columns = columns
+        # Fill new cells
+        for widget in self._items.values():
+            widget.update(widget.data)
+        self._invalidate()
 
     @property
     def sort(self):
@@ -496,6 +536,9 @@ class ListWidgetBase(urwid.WidgetWrap):
                 self._marked.add(widget)
             else:
                 self._marked.discard(widget)
+        # Marked items may all be invisible, but their number is displayed.
+        # There's no need to arrange items, so we don't call self._invalidate().
+        super()._invalidate()
 
     def _select_items_for_marking(self, all):
         if self.focused_widget is not None:

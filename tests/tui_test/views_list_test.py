@@ -13,9 +13,12 @@ from stig.client.sorters.base import SorterBase, SortSpec  # noqa: E402
 from stig.tui import tuiobjects  # noqa: E402,F401
 from stig.tui.keymap import KeyMap  # noqa: E402
 from stig.tui.table import ColumnHeaderWidget  # noqa: E402
-from stig.tui.views.base import CellWidgetBase, ItemWidgetBase, ListWidgetBase, Style  # noqa: E402
+from stig.tui.views.base import (CellWidgetBase, ItemWidgetBase,  # noqa: E402
+                                 ListWidgetBase, Style)
 from stig.tui.views.common_columns import MarkedBase  # noqa: E402
 from stig.views import ColumnBase  # noqa: E402
+
+from ._handle_urwidpatches import setUpModule, tearDownModule  # noqa: E402,F401 isort:skip
 
 
 class Sorter(SorterBase):
@@ -278,3 +281,86 @@ class TestListWidgetDoesNoUnnecessaryWork(ListWidgetTestCase):
         self.show(lst)
         self.feed(lst, 'a1', 'a2', 'b1')
         self.assertEqual([c[0][1] for c in lst.title_updater.call_args_list], [' [3]', ' [2]'])
+
+    def test_marking_does_not_arrange_items(self):
+        lst = self.make_list()
+        self.feed(lst, *self.names)
+        calls = lst.limit_calls
+        lst.mark(toggle=True)
+        self.show(lst)
+        lst.mark(all=True)
+        self.show(lst)
+        self.assertEqual(lst.limit_calls, calls)
+
+
+class TestListWidgetCreatesAndUpdatesOnlyVisibleCells(ListWidgetTestCase):
+    names = [f'{i:03}' for i in range(100)]
+
+    def test_rows_are_created_when_they_become_visible(self):
+        lst = self.make_list()
+        self.feed(lst, *self.names)
+        self.assertEqual(lst.count, 100)
+        self.assertLess(len(lst._table._members), 10)
+        lst.focus_position = 50
+        self.assertIn('050', self.show(lst))
+        self.assertLess(len(lst._table._members), 20)
+
+    def test_only_visible_rows_are_updated(self):
+        lst = self.make_list()
+        self.feed(lst, *self.names)
+        Name.updates = 0
+        self.feed(lst, *self.names)
+        self.assertLess(Name.updates, 10)
+
+    def test_visible_items_display_new_data(self):
+        # Torrents are updated in place, i.e. it's always the same object
+        data = {'id': 'a', 'name': 'old', 'size': 1}
+        lst = self.make_list()
+        for name in ('old', 'new', 'newer'):
+            data['name'] = name
+            lst._data_dict = {'a': data}
+            lst._invalidate()
+            self.assertEqual(self.show(lst), [name])
+
+    def test_invisible_items_display_new_data_when_they_become_visible(self):
+        lst = self.make_list(sort=None)
+        data = make_data(*self.names)
+        lst._data_dict = data
+        lst._invalidate()
+        canvases = [self.canvas for _ in (self.show(lst),)]
+        for new_name in ('foo', 'bar'):
+            lst.focus_position = 99
+            self.assertNotIn('000', self.show(lst))
+            canvases.append(self.canvas)
+            data['000']['name'] = new_name
+            lst._data_dict = dict(data)
+            lst._invalidate()
+            self.show(lst)
+            canvases.append(self.canvas)
+            lst.focus_position = 0
+            self.assertEqual(self.show(lst)[0], new_name)
+            canvases.append(self.canvas)
+
+    def test_marks_of_invisible_items(self):
+        lst = self.make_list()
+        self.feed(lst, *self.names)
+        lst.mark(all=True)
+        self.assertEqual(self.show(lst), ['#'] * 5)
+        self.assertEqual(lst.marked_count, 100)
+        lst.focus_position = 70
+        self.assertEqual(self.show(lst), ['#'] * 5)
+        lst.unmark(toggle=True)
+        self.assertEqual(sorted(self.show(lst)), ['#'] * 4 + ['070'])
+        lst.unmark(all=True)
+        lst.focus_position = 10
+        self.assertNotIn('#', self.show(lst))
+
+    def test_columns_are_changed(self):
+        lst = self.make_list(columns=('name',))
+        self.feed(lst, *self.names)
+        lst.mark(toggle=True)
+        lst.columns = ('marked', 'size', 'name')
+        self.assertEqual(self.show(lst), ['#', '3', '3', '3', '3'])
+        self.assertEqual(self.canvas.text[2].split(), [b'3', b'001'])
+        lst.focus_position = 99
+        self.assertEqual(self.show(lst), ['3'] * 5)
