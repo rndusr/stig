@@ -181,6 +181,11 @@ _patched_classes['AsyncioEventLoop'] = AsyncioEventLoop_patched
 # Add support for ScrollBar class (see stig.tui.scroll)
 # https://github.com/urwid/urwid/issues/226
 class ListBox_patched(urwid.ListBox):
+    # Whether to assume that every item is one row high when calculating the
+    # scrollbar.  Otherwise, all items have to be created and measured, which
+    # takes long for long lists.
+    estimate_rows = False
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._rows_max = None
@@ -209,6 +214,8 @@ class ListBox_patched(urwid.ListBox):
                 # positions.
                 positions = tuple(self.body.positions())
                 focus_index = positions.index(focus_pos)
+                if self.estimate_rows:
+                    return max(0, focus_index - offset_rows)
                 widgets_above_focus = (body[pos] for pos in positions[:focus_index])
             else:
                 # Treat body like a normal list
@@ -222,7 +229,9 @@ class ListBox_patched(urwid.ListBox):
         if self._rows_max is None:
             flow_size = (size[0],)
             body = self.body
-            if hasattr(body, 'positions'):
+            if self.estimate_rows:
+                self._rows_max = sum(1 for _ in body.positions())
+            elif hasattr(body, 'positions'):
                 self._rows_max = sum(body[pos].rows(flow_size) for pos in body.positions())
             else:
                 self._rows_max = sum(w.rows(flow_size) for w in self.body)

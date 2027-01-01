@@ -38,8 +38,8 @@ class TestFileListWidget(unittest.TestCase):
         self.canvas = self.list.render(self.size, focus=True)
         return [' '.join(row.decode().rstrip('█ ').split()) for row in self.canvas.text[1:] if row.strip()]
 
-    def many_files(self, downloaded=0):
-        return make_torrent(1, 'foo', **{f'f{i:02}': downloaded for i in range(30)})
+    def many_files(self, downloaded=0, number=30):
+        return make_torrent(1, 'foo', **{f'f{i:02}': downloaded for i in range(number)})
 
     def test_empty(self):
         self.assertEqual(self.show(), [])
@@ -85,3 +85,46 @@ class TestFileListWidget(unittest.TestCase):
         rows = self.show()
         self.assertEqual([r.split()[-2:] for r in rows],
                          [['foo', '50'], ['├➤a', '0'], ['├➤ab', '100'], ['└➤b', '50']])
+
+    def test_filter_without_matches(self):
+        self.feed(make_torrent(1, 'foo', a=0, b=500))
+        self.list.secondary_filter = '~nothing'
+        self.assertEqual(self.show(), ['foo (2 files filtered) 25'])
+        self.list.secondary_filter = None
+        self.assertEqual(len(self.show()), 3)
+
+    def test_file_name_with_newline(self):
+        rows = self.feed(make_torrent(1, 'foo', **{'a\nb': 0, 'c': 0}))
+        self.assertEqual(rows, ['foo 0', '├➤a 0', '│ b', '└➤c 0'])
+
+    def test_search(self):
+        self.feed(self.many_files())
+        self.list.focus_match('~f27', reverse=False)
+        self.assertEqual(self.list.focused_widget.data['name'], 'f27')
+
+    def test_thousands_of_files(self):
+        self.feed(self.many_files(number=2000))
+        widgets = list(self.list._filetree.widgets)
+        self.assertEqual(len(widgets), 2001)
+        self.list.focus_position = 1000
+        self.list.mark()
+        self.assertEqual(self.list.marked_count, 1)
+
+        # Only cells of visible files are created
+        self.assertLess(len(self.list._table), 20)
+        for i in range(5):
+            self.list.keypress(self.size, 'up')
+            self.show()
+        self.assertLess(len(self.list._table), 30)
+
+        # Widgets are not created again
+        self.assertEqual([id(w) for w in widgets],
+                         [id(w) for w in self.list._filetree.widgets])
+
+        # All files are updated
+        self.feed(self.many_files(downloaded=500, number=2000))
+        for focus_position in (2000, 1000, 1):
+            self.list.focus_position = focus_position
+            rows = self.show()
+            self.assertEqual({row.split()[-1] for row in rows}, {'50'})
+            self.assertEqual(any(row.startswith('#') for row in rows), focus_position == 1000)

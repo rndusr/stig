@@ -11,7 +11,6 @@
 
 import builtins
 from collections import abc
-from functools import lru_cache
 
 import urwid
 import urwidtrees
@@ -35,10 +34,14 @@ class FileTreeDecorator(ArrowTree):
         self._filewidgetcls = keymap.wrap(FileItemWidget, context='file')
         self._table = table
         self._ffilter = ffilter
-        self._widgets = {}
         self._filtered_counts = {}
         forest = self._create_file_forest(torrents)
         super().__init__(forest, indent=2)
+        # The tree never changes and walking through it is slow
+        self._positions = tuple(super().positions())
+        # Each widget creates its cells when it becomes visible
+        self._widgets = {pos: self._create_widget(pos) for pos in self._positions}
+        self._widgets_by_id = {w.id: w for w in self._widgets.values()}
 
     def _file_is_filtered(self, tfile):
         if self._ffilter is None:
@@ -110,15 +113,11 @@ class FileTreeDecorator(ArrowTree):
         self.filecount = fcount
         return forest
 
-    @lru_cache(maxsize=1024)
-    def decorate(self, pos, data, is_first=True):
+    def _create_widget(self, pos):
         decorate = super().decorate
 
         def make_cells():
-            # We can use the tree position as table ID.  There may already be a
-            # row with the same ID from a previous tree or if this widget was
-            # dropped from the cache.
-            self._table.remove(pos)
+            # We can use the tree position as table ID
             row = self._table.get_row(pos)
 
             # We use parent's decorate() method to give the name column a tree
@@ -126,7 +125,7 @@ class FileTreeDecorator(ArrowTree):
             # apply new data to the widget.  This is dirty but it works.
             if row.exists('name'):
                 update_method = row.name.update
-                decowidget = decorate(pos, row.name, is_first=is_first)
+                decowidget = decorate(pos, row.name)
                 decowidget.update = update_method
                 row.replace('name', decowidget)
 
@@ -134,12 +133,16 @@ class FileTreeDecorator(ArrowTree):
 
         # Wrap the whole row in a FileItemWidget with keymapping.  This also
         # applies all the other values besides the name (size, progress, etc).
-        file_widget = self._filewidgetcls(data, make_cells)
-        self._widgets[data['id']] = file_widget
-        return file_widget
+        return self._filewidgetcls(self[pos], make_cells)
+
+    def get_decorated(self, pos):
+        return self._widgets[pos]
+
+    def positions(self, reverse=False):
+        return reversed(self._positions) if reverse else iter(self._positions)
 
     def update(self, torrents):
-        widgets = self._widgets
+        widgets = self._widgets_by_id
         for t in torrents:
             # Update file nodes
             for f in t['files'].files:
@@ -194,6 +197,7 @@ class FileListWidget(ListWidgetBase):
 
     def __init__(self, srvapi, keymap, tfilter, ffilter, columns=None, title=None):
         super().__init__(srvapi, keymap, columns=columns, title=title)
+        self._listbox.estimate_rows = True
         self._tfilter = tfilter
         self._ffilter = ffilter
         self._secondary_filter = None
@@ -232,6 +236,7 @@ class FileListWidget(ListWidgetBase):
         elif sffilter is not None:
             ffilter = ffilter & sffilter
 
+        self._table.clear()  # Rows are identified by their position in the tree
         self._filetree = FileTreeDecorator(self._torrents, self._keymap, self._table, ffilter)
         self._listbox.body = urwidtrees.widgets.TreeListWalker(self._filetree)
 
