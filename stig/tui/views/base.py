@@ -10,6 +10,7 @@
 # http://www.gnu.org/licenses/gpl-3.0.txt
 
 import collections
+import operator
 
 import urwid
 from urwid import ScrollBar
@@ -17,6 +18,9 @@ from urwid import ScrollBar
 from ..main import redraw_screen
 from ..table import ColumnHeaderWidget, Table
 from ..tuiobjects import bottombar
+
+from ...logging import make_logger  # isort:skip
+log = make_logger(__name__)
 
 
 class Style():
@@ -188,14 +192,15 @@ class ListWidgetBase(urwid.WidgetWrap):
         self._data_dict = None
         self._marked = set()
 
-        self._existing_widgets = set()
-        self._hidden_widgets = set()
+        self._items = {}  # Map item IDs to ItemWidgetBase instances, including hidden ones
+        self._must_arrange_items = False
 
         self._sort = sort
         self._sort_orig = sort
 
         self._title_name = title
         self.title_updater = None
+        self._displayed_title = None
 
         self._table = Table(**self.tuicolumns)
         self._table.columns = columns or ()
@@ -225,30 +230,42 @@ class ListWidgetBase(urwid.WidgetWrap):
 
     @redraw_screen
     def _invalidate(self):
-        if self.title_updater is not None:
-            # First argument can be cropped if too long, second argument is fixed
-            self.title_updater(self.title, ' [%d]' % self.count)
+        """
+        Update, filter and sort items the next time this list is rendered
+
+        This must be called if anything changes that affects which items are
+        listed or their order.  It is not called if only the appearance of some
+        child widget changes, e.g. when the user moves the focus.
+        """
+        self._must_arrange_items = True
+        # Unless we've been rendered, we don't know how many items are hidden
+        if self.secondary_filter is None:
+            self._update_title()
         super()._invalidate()
 
+    def _update_title(self):
+        # First argument can be cropped if too long, second argument is fixed
+        title = (self.title, ' [%d]' % self.count)
+        if self.title_updater is not None and title != self._displayed_title:
+            self._displayed_title = title
+            self._run_title_updater(*title)
+
+    # If the title changes while we are rendered, the tab bar is already drawn
+    @redraw_screen
+    def _run_title_updater(self, *title):
+        self.title_updater(*title)
+
     def render(self, size, focus=False):
-        # Remember focused item widget in case items get added or removed
-        focusedw = self.focused_widget
-
+        # NOTE: This is called every time the focus moves, so don't do anything
+        #       here that takes longer if there are more items.
         if self._data_dict is not None:
-            self._update_existing_widgets(self._data_dict)
+            self._update_items(self._data_dict)
             self._data_dict = None
+            self._must_arrange_items = True
 
-        self._hide_or_unhide_widgets()
-        self._sort_widgets()
-
-        # Ensure focus doesn't change when items get added or removed
-        if focusedw is not None and self.focused_widget is not None and \
-           focusedw.id != self.focused_widget.id:
-            focused_id = focusedw.id
-            for i,w in enumerate(self._listbox.body):
-                if w.id == focused_id:
-                    self._listbox.focus_position = i
-                    break
+        if self._must_arrange_items:
+            self._must_arrange_items = False
+            self._arrange_items()
 
         # Update number of marked items in this list
         bottombar.marked.update(len(self._marked))
@@ -257,75 +274,75 @@ class ListWidgetBase(urwid.WidgetWrap):
         # example when the CLI is open
         return super().render(size, focus=True)
 
-    def _update_existing_widgets(self, data_dict):
-        existing_widgets = self._existing_widgets
-        dead_widgets = []
+    def _update_items(self, data_dict):
+        """Create, update and remove item widgets so they match `data_dict`"""
+        items = self._items
 
-        for w in existing_widgets:  # w = *ItemWidget instance
-            id = w.id
-            try:
-                # Update existing *ItemWidget instances with new data
-                w.update(data_dict[id])
-                del data_dict[id]
-            except KeyError:
-                # Item no longer exists in data_dict anymore
-                dead_widgets.append(w)
+        for id in tuple(items):
+            if id not in data_dict:
+                # self._marked may have a reference, too
+                self._marked.discard(items.pop(id))
+                self._table.remove(id)
 
-        # Remove dead *ItemWidget instances
+        for id,data in data_dict.items():
+            if id in items:
+                items[id].update(data)
+            else:
+                self._table.register(id)
+                items[id] = self._ListItemClass(data, self._table.get_row(id))
+
+    def _arrange_items(self):
+        """Filter and sort item widgets"""
+        # urwid's list walkers look for the new focus and announce a change
+        # every time they are modified, and finding an item in them is slow.
+        # Do everything with normal lists and sets and modify the walker once.
         walker = self._listbox.body
-        marked = self._marked
-        for w in dead_widgets:
-            if w in walker:
-                walker.remove(w)
-            existing_widgets.remove(w)
-            marked.discard(w)  # self._marked may have a reference too
+        items = self._items.values()
 
-        # Any items that haven't been used to update an existing *ItemWidget instance are new
-        if data_dict:
-            table = self._table
-            ListItemClass = self._ListItemClass
-            for data_id,data in data_dict.items():
-                table.register(data_id)
-                row = table.get_row(data_id)
-                existing_widgets.add(ListItemClass(data, row))
+        # Keys may be missing when adding a new filter or sort order that needs
+        # previously unneeded keys (e.g. "started" needs "time-started", which
+        # is normally not used).  The new request is already registered in
+        # client.trequestpool and we are called again when the response with the
+        # new keys arrives.
+        try:
+            hidden = set(self._limit_items(items))
+        except KeyError as e:
+            log.debug('Cannot filter items yet because of missing key: %r', e)
+            hidden = set(items).difference(walker)
 
-    def _sort_widgets(self):
-        walker = self._listbox.body
+        visible = {w for w in items if w not in hidden}
+        remaining = [w for w in walker if w in visible]
+        added = visible.difference(remaining)
+        arranged = remaining + [w for w in items if w in added]
         if self._sort is not None:
             try:
-                self._sort.apply(walker,
-                                 item_getter=lambda w: w.data,
-                                 inplace=True)
-            except KeyError:
-                # This happens when adding a new sort order that needs
-                # previously unneeded keys (e.g. "started" needs "time-started",
-                # which is normally not used).  The new request is correctly
-                # registered in client.trequestpool, but when the async RPC
-                # request is made, the asyncio loop yields control to the TUI,
-                # which redraws (i.e. sorts) the list with the old widget.data.
-                # (I couldn't figure out why this redraw happens.)  Ignoring the
-                # KeyError fixes this because as soon as the RPC response gets
-                # through, a new redraw is issued and the new sort exists.
-                pass
+                arranged = self._sort.apply(arranged, item_getter=operator.attrgetter('data'))
+            except KeyError as e:
+                log.debug('Cannot sort items yet because of missing key: %r', e)
 
-    def _hide_or_unhide_widgets(self):
-        walker = self._listbox.body
-        existing_widgets = self._existing_widgets
-        hidden_ids = tuple(w.id for w in self._limit_items(existing_widgets))
-        for w in existing_widgets:
-            widget_is_visible = w in walker
-            hide_widget = w.id in hidden_ids
-            if hide_widget and widget_is_visible:
-                walker.remove(w)
-                self._hidden_widgets.add(w)
-            elif not hide_widget and not widget_is_visible:
-                walker.append(w)
+        focused_widget = self.focused_widget
+        if focused_widget is not None and len(remaining) < len(walker):
+            # Keep focus on the same item or move it to the next remaining item
+            focus_position = sum(w in visible for w in walker[:walker.focus])
+            walker[:] = remaining
+            if remaining:
+                walker.focus = min(focus_position, len(remaining) - 1)
+            focused_widget = self.focused_widget
 
-        if self.title_updater is not None:
-            self.title_updater(self.title, ' [%d]' % self.count)
+        if arranged != walker:
+            walker[:] = arranged
+            if focused_widget is not None:
+                # Ensure focus doesn't change when items are added or moved
+                if focused_widget is not self.focused_widget:
+                    self._listbox.focus_position = arranged.index(focused_widget)
+            elif self.focusable_items:
+                # The walker was empty and moved the focus behind the new items
+                walker.focus = 0
+
+        self._update_title()
 
     def _limit_items(self, existing_widgets):
-        """Iterate over filtered widgets"""
+        """Iterate over widgets in `existing_widgets` that should be hidden"""
         return ()
 
     def _iterate_items(self, start, reverse):
@@ -370,6 +387,8 @@ class ListWidgetBase(urwid.WidgetWrap):
 
     def clear(self):
         """Remove all list items"""
+        self._data_dict = None
+        self._items.clear()
         self._table.clear()
         self._listbox.body[:] = ()
         self._listbox._invalidate()
@@ -399,6 +418,7 @@ class ListWidgetBase(urwid.WidgetWrap):
             self._sort = self._sort_orig
         else:
             self._sort = sort
+        self._invalidate()
 
     @property
     def count(self):

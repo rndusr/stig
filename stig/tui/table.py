@@ -56,6 +56,10 @@ class Table():
         """Return a row, i.e. a Group(cls=Columns) object created by register()"""
         return self._members[member_id]
 
+    def remove(self, member_id):
+        """Remove a row created by register()"""
+        del self._members[member_id]
+
     @property
     def headers(self):
         """Header row (a Group(cls=Columns) object)"""

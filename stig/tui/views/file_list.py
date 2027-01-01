@@ -227,6 +227,10 @@ class FileListWidget(ListWidgetBase):
         self._filetree = FileTreeDecorator(self._torrents, self._keymap, self._table, ffilter)
         self._listbox.body = urwidtrees.widgets.TreeListWalker(self._filetree)
 
+    def _arrange_items(self):
+        # Filtering and sorting is done when the tree is created
+        self._update_title()
+
     def _update_listitems(self, torrents=()):
         if torrents:
             self._filetree.update(torrents)
