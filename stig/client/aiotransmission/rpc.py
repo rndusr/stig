@@ -90,9 +90,22 @@ class RPCProtocol:
         If applicable, this is the list of torrents or the arguments of the
         response, otherwise the whole response.
 
+        Requests for recently active torrents also report the IDs of recently
+        removed torrents.  In that case, this is a dictionary with the keys
+        'torrents' and 'removed'.
+
         Raises RPCError if the daemon reported an error.
         """
         raise NotImplementedError()
+
+    @staticmethod
+    def _unpack_torrents(arguments):
+        if (isinstance(arguments, dict)
+                and 'torrents' in arguments
+                and 'removed' not in arguments):
+            return arguments['torrents']
+        else:
+            return arguments
 
     def __repr__(self):
         t = type(self).__name__
@@ -119,11 +132,7 @@ class LegacyRPC(RPCProtocol):
         if answer['result'] != 'success':
             raise RPCError(answer['result'].capitalize())
         elif 'arguments' in answer:
-            arguments = answer['arguments']
-            if 'torrents' in arguments:
-                return arguments['torrents']
-            else:
-                return arguments
+            return self._unpack_torrents(answer['arguments'])
         else:
             return answer
 
@@ -161,11 +170,8 @@ class JSONRPC(RPCProtocol):
         if 'error' in answer:
             raise RPCError(self._error_message(answer['error']))
         else:
-            result = apicompat.response_to_legacy(method, answer.get('result', {}))
-            if isinstance(result, dict) and 'torrents' in result:
-                return result['torrents']
-            else:
-                return result
+            return self._unpack_torrents(
+                apicompat.response_to_legacy(method, answer.get('result', {})))
 
     @staticmethod
     def _error_message(error):
@@ -251,6 +257,17 @@ class TransmissionRPC:
     def protocol(self):
         """Name of the RPC protocol we're talking to the daemon or None if not connected"""
         return self._protocol.name if self._protocol is not None else None
+
+    @property
+    def session_id(self):
+        """
+        Session ID the daemon gave us or None if it didn't give us any yet
+
+        The daemon generates a new one when it is started (and occasionally
+        while it is running).  Torrent IDs are only valid until the daemon is
+        restarted, so they can't be trusted anymore if this changes.
+        """
+        return self._headers.get(CSRF_HEADER)
 
     @property
     def version(self):

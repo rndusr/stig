@@ -91,7 +91,7 @@ class TorrentRequestPool(RequestPoller):
 
             log.debug('Combined filters: %s', kwargs['torrents'])
             log.debug('Combined keys: %s', kwargs['keys'])
-            self.set_request(self._api.torrents, **kwargs)
+            self.set_request(self._api.torrents, incremental=True, **kwargs)
 
     def _handle_torrent_list(self, response):
         # If the request failed, response is None and tlist is empty.

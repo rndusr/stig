@@ -24,7 +24,7 @@ class FakeTorrentAPI():
         self.tlist = FAKE_TORRENTS
         self.delay = 0
 
-    async def torrents(self, torrents=None, keys='ALL'):
+    async def torrents(self, torrents=None, keys='ALL', incremental=False):
         if self.delay:
             await asyncio.sleep(self.delay)
         self.calls += 1

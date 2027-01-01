@@ -190,12 +190,9 @@ class FakeTransmissionDaemon:
 
         self.requests.append(await request.json())
 
-        if CSRF_HEADER not in request.headers:
+        if request.headers.get(CSRF_HEADER) != SESSION_ID:
             resp = web.Response(headers={CSRF_HEADER: SESSION_ID},
                                 status=CSRF_ERROR_CODE)
-        elif request.headers[CSRF_HEADER] != SESSION_ID:
-            raise RuntimeError('Attempt to connect with wrong session id: {}'
-                               .format(request.headers[CSRF_HEADER]))
         elif isinstance(self.response, web.Response):
             resp = self.response
         elif not valid_auth():
