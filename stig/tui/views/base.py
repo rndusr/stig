@@ -166,6 +166,12 @@ class ItemWidgetBase(urwid.delegate_to_widget_mixin('_row')):
 
         return self._cells_widget
 
+    def forget_cells(self):
+        """Free resources until this item becomes visible again"""
+        self._cells_widget = None
+        self._row_widget = None
+        self._is_outdated = True
+
     @property
     def _row(self):
         """The actual widget that is displayed"""
@@ -216,6 +222,10 @@ class ListWidgetBase(urwid.WidgetWrap):
     keymap_context  = NotImplemented
     palette_name    = NotImplemented
     focusable_items = False
+
+    # Remove cell widgets of invisible items if there are more than this many (or
+    # 3 screens if that is more)
+    max_rows = 200
 
     def __init__(self, srvapi, keymap, columns=None, sort=None, title=None):
         self._srvapi = srvapi
@@ -307,9 +317,28 @@ class ListWidgetBase(urwid.WidgetWrap):
         # Update number of marked items in this list
         bottombar.marked.update(len(self._marked))
 
+        self._forget_invisible_cells(maxrow=size[1])
+
         # focus=True because we always want to highlight the focused item, for
         # example when the CLI is open
         return super().render(size, focus=True)
+
+    def _forget_invisible_cells(self, maxrow):
+        """
+        Remove cell widgets that are more than one screen away from the focus
+
+        Every cell consists of many objects that Python's garbage collector must
+        look at regularly.  After scrolling through a list with thousands of
+        items, that can freeze the TUI for more than a second.
+        """
+        if len(self._table) > max(self.max_rows, 3 * maxrow):
+            walker = self._listbox.body
+            focus = walker.focus or 0
+            nearby = {w.id for w in walker[max(0, focus - maxrow):focus + maxrow + 1]}
+            for id in self._table.ids:
+                if id not in nearby:
+                    self._items[id].forget_cells()
+                    self._table.remove(id)
 
     def _update_items(self, data_dict):
         """Create, update and remove item widgets so they match `data_dict`"""

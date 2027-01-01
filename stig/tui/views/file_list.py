@@ -190,6 +190,7 @@ class FileListWidget(ListWidgetBase):
     keymap_context  = 'file'
     palette_name    = 'filelist'
     focusable_items = True
+    max_rows        = float('inf')  # Cells of files are managed by FileTreeDecorator
 
     def __init__(self, srvapi, keymap, tfilter, ffilter, columns=None, title=None):
         super().__init__(srvapi, keymap, columns=columns, title=title)

@@ -156,12 +156,14 @@ class Group(urwid.WidgetWrap):
             self._items_list.insert(position, item)
             self._items_dict[item['name']] = item
 
-            # Insert dummy widget
-            content = (_Fill(), self._parse_options(0))
-            self._main.contents.insert(position, content)
-
             if visible:
-                self.show(name)
+                self._main.contents.insert(position, (widget, options))
+                if widget.selectable():
+                    self.focus_name = name
+            else:
+                # Insert dummy widget
+                content = (_Fill(), self._parse_options(0))
+                self._main.contents.insert(position, content)
 
     def remove(self, name):
         """Remove widget from group"""
@@ -179,6 +181,13 @@ class Group(urwid.WidgetWrap):
 
     def clear(self):
         """Remove all removable items"""
+        if all(item['removable'] for item in self._items_list):
+            # This is much faster than removing items individually
+            self._items_list.clear()
+            self._items_dict.clear()
+            del self._main.contents[:]
+            return
+
         for item in tuple(self._items_list):
             if item['removable']:
                 self.remove(item['name'])

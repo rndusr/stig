@@ -54,9 +54,22 @@ class Table():
             self._members[member_id] = self._create_row()
         return self._members[member_id]
 
+    def __len__(self):
+        """Number of existing rows"""
+        return len(self._members)
+
+    @property
+    def ids(self):
+        """IDs of existing rows"""
+        return tuple(self._members)
+
     def remove(self, member_id):
-        """Forget row if it exists"""
-        self._members.pop(member_id, None)
+        """Remove row if it exists"""
+        if member_id in self._members:
+            # urwid's container widgets and their `contents` reference each
+            # other.  If we don't remove the cells, they aren't freed until the
+            # garbage collector looks for reference cycles.
+            self._members.pop(member_id).clear()
 
     @property
     def headers(self):

@@ -1,5 +1,7 @@
+import gc
 import logging
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -169,6 +171,7 @@ class TestListWidgetItems(ListWidgetTestCase):
 
     def test_items_are_added_and_removed_even_if_keys_are_missing(self):
         lst = self.make_list()
+        lst.max_rows = 2
         for key in ('sort', 'limit'):
             lst.sort = Sorter(('name',))
             lst.limit = None
@@ -181,6 +184,7 @@ class TestListWidgetItems(ListWidgetTestCase):
                 exp_items = ['a', 'c']  # We don't know if "d" should be hidden
             self.assertEqual(self.feed(lst, 'd', 'c', 'a'), exp_items)
             self.assertEqual(set(lst._items), {'a', 'c', 'd'})
+            self.assertLessEqual(set(lst._table.ids), set(lst._items))
 
     def test_limited_items(self):
         lst = self.make_list()
@@ -354,6 +358,42 @@ class TestListWidgetCreatesAndUpdatesOnlyVisibleCells(ListWidgetTestCase):
         lst.unmark(all=True)
         lst.focus_position = 10
         self.assertNotIn('#', self.show(lst))
+
+    def test_cells_of_invisible_rows_are_removed(self):
+        lst = self.make_list()
+        lst.max_rows = 20
+        self.feed(lst, *self.names)
+        lst.focus_position = 1
+        lst.mark(toggle=True)
+        for i in range(0, 100, 3):
+            lst.focus_position = i
+            self.assertIn(self.names[i], [row.decode().split()[-2] for row in self.show_all(lst)])
+            self.assertLess(len(lst._table), 30)
+            self.assertEqual({id for id,w in lst._items.items() if w._cells_widget is not None},
+                             set(lst._table.ids))
+
+        # Items look the same when their cells are created again
+        self.feed(lst, *self.names)
+        lst.focus_position = 0
+        self.assertEqual(self.show(lst), ['000', '#', '002', '003', '004'])
+        self.assertEqual([w.id for w in lst.marked], ['001'])
+
+    def test_removing_cells_does_not_create_reference_cycles(self):
+        lst = self.make_list()
+        self.feed(lst, *self.names)
+        cell = weakref.ref(lst._table.get_row('001').name)
+        self.canvas = None  # Canvases reference the widgets they were created by
+        gc.disable()
+        try:
+            lst._items['001'].forget_cells()
+            lst._table.remove('001')
+            self.assertIsNone(cell())
+        finally:
+            gc.enable()
+
+    def show_all(self, lst):
+        self.show(lst)
+        return [row for row in self.canvas.text[1:] if row.strip()]
 
     def test_columns_are_changed(self):
         lst = self.make_list(columns=('name',))
