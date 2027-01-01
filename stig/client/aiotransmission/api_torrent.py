@@ -63,6 +63,7 @@ class _TorrentCache():
     def get(self, *ids):
         """Return tuple of Torrent objects"""
         if ids:
+            ids = set(ids)
             return tuple(t for tid,t in self._tdict.items() if tid in ids)
         else:
             return tuple(self._tdict.values())
@@ -325,7 +326,7 @@ class TorrentAPI(TorrentAPIBase):
             tlist = self._tcache.get(*ids)
 
             # Provide error for requested IDs that don't exist
-            existing_ids = tuple(t['id'] for t in tlist)
+            existing_ids = set(t['id'] for t in tlist)
             for tid in ids:
                 if tid not in existing_ids:
                     errors.append('No torrent with ID: %d' % tid)
