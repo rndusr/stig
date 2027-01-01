@@ -246,7 +246,7 @@ _RPC_KEYS = (
 )
 
 # The daemon uses different legacy names for the same value depending on the
-# context, so these can't be part of the lookup tables below.
+# context, so TO_LEGACY alone is ambiguous.  See the _TO_LEGACY_* tables below.
 _DOWNLOAD_DIR_LEGACY_TORRENT   = 'downloadDir'   # torrent-get/torrent-set
 _DOWNLOAD_DIR_LEGACY_SESSION   = 'download-dir'  # session-get/session-set/torrent-add
 _TOTAL_SIZE_LEGACY_TORRENT     = 'totalSize'     # torrent-get
@@ -258,34 +258,47 @@ TO_CURRENT[_TOTAL_SIZE_LEGACY_FREE_SPACE] = 'total_size'
 
 TO_LEGACY = {current: legacy for current,legacy in _RPC_KEYS}
 
+# Resolving the ambiguous names here means translating a name is always a plain
+# dictionary lookup
+_TO_LEGACY_TORRENT = {**TO_LEGACY,
+                      'download_dir': _DOWNLOAD_DIR_LEGACY_TORRENT,
+                      'total_size': _TOTAL_SIZE_LEGACY_TORRENT}
+_TO_LEGACY_SESSION = {**TO_LEGACY,
+                      'download_dir': _DOWNLOAD_DIR_LEGACY_SESSION,
+                      'total_size': _TOTAL_SIZE_LEGACY_FREE_SPACE}
+
 # Methods whose arguments and response use the torrent flavour of the ambiguous
 # legacy names above
 _TORRENT_METHODS = ('torrent_get', 'torrent_set')
 
 # Values of these keys are RPC strings themselves and must be translated, too
-_KEYS_WITH_RPC_STRINGS = ('fields', 'ids', 'method', 'torrents')
+_KEYS_WITH_RPC_STRINGS = frozenset(('fields', 'ids', 'method', 'torrents'))
+
+# Exact types that can't contain anything that needs to be translated
+_SCALAR_TYPES = frozenset((str, int, float, bool, type(None)))
 
 
-def _convert_key(name, names, is_torrent):
-    if names is TO_LEGACY:
-        if name == 'download_dir':
-            return _DOWNLOAD_DIR_LEGACY_TORRENT if is_torrent else _DOWNLOAD_DIR_LEGACY_SESSION
-        elif name == 'total_size':
-            return _TOTAL_SIZE_LEGACY_TORRENT if is_torrent else _TOTAL_SIZE_LEGACY_FREE_SPACE
-    return names.get(name, name)
-
-
-def _convert(obj, names, is_torrent, key=None):
+def _convert(obj, names, key=None):
+    # This runs on every value of every response, i.e. easily 100k times per
+    # poll, so avoid calling it for scalars.  `issuperset(map(type, ...))` finds
+    # dicts and lists without any nested containers without running a Python
+    # loop.
     if isinstance(obj, dict):
-        converted = {}
-        for k,v in obj.items():
-            new_key = _convert_key(k, names, is_torrent)
-            converted[new_key] = _convert(v, names, is_torrent, new_key)
+        get = names.get
+        converted = {get(k, k): v for k,v in obj.items()}
+        if not (_SCALAR_TYPES.issuperset(map(type, converted.values()))
+                and _KEYS_WITH_RPC_STRINGS.isdisjoint(converted)):
+            for k,v in converted.items():
+                if type(v) not in _SCALAR_TYPES or k in _KEYS_WITH_RPC_STRINGS:
+                    # Replacing values while iterating is ok, adding keys isn't
+                    converted[k] = _convert(v, names, k)
         return converted
     elif isinstance(obj, (list, tuple)):
-        return [_convert(item, names, is_torrent, key) for item in obj]
+        if key not in _KEYS_WITH_RPC_STRINGS and _SCALAR_TYPES.issuperset(map(type, obj)):
+            return list(obj)
+        return [_convert(item, names, key) for item in obj]
     elif isinstance(obj, str) and key in _KEYS_WITH_RPC_STRINGS:
-        return _convert_key(obj, names, is_torrent)
+        return names.get(obj, obj)
     else:
         return obj
 
@@ -296,19 +309,19 @@ def _wanted_to_legacy(result):
         for torrent in result.get('torrents', ()):
             if isinstance(torrent, dict):
                 wanted = torrent.get('wanted')
-                if isinstance(wanted, list) and all(isinstance(w, bool) for w in wanted):
-                    torrent['wanted'] = [int(w) for w in wanted]
+                if isinstance(wanted, list) and set(map(type, wanted)) == {bool}:
+                    torrent['wanted'] = list(map(int, wanted))
 
 
 def request_to_current(method, arguments):
     """Return copy of `arguments` with legacy RPC strings replaced by current ones"""
-    return _convert(arguments, TO_CURRENT, method in _TORRENT_METHODS)
+    return _convert(arguments, TO_CURRENT)
 
 
 def response_to_legacy(method, result):
     """Return copy of `result` with current RPC strings replaced by legacy ones"""
     is_torrent = (method in _TORRENT_METHODS
                   or (isinstance(result, dict) and 'torrents' in result))
-    converted = _convert(result, TO_LEGACY, is_torrent)
+    converted = _convert(result, _TO_LEGACY_TORRENT if is_torrent else _TO_LEGACY_SESSION)
     _wanted_to_legacy(converted)
     return converted

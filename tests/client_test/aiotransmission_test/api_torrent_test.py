@@ -5,7 +5,8 @@ from unittest.mock import patch
 import resources_aiotransmission as rsrc
 
 from stig.client import MAX_TORRENT_FILE_SIZE
-from stig.client.aiotransmission.api_torrent import TorrentAPI
+from stig.client.aiotransmission.api_torrent import (FULL_SYNC_INTERVAL, RECENTLY_ACTIVE_MAX_AGE,
+                                                     TorrentAPI)
 from stig.client.aiotransmission.rpc import TransmissionRPC
 from stig.client.aiotransmission.torrent import Torrent
 from stig.client.filters.torrent import TorrentFilter
@@ -499,3 +500,131 @@ class TestTrackerReplace(TorrentAPITestCase):
         response = await self.api.tracker_replace(TorrentFilter('id=1'), 'http://same', 'http://same')
         self.assertEqual(response.success, False)
         self.assertEqual(response.errors, ('Old and new URL are identical',))
+
+
+class TestIncrementalRequests(TorrentAPITestCase):
+    """Fake daemon that keeps track of which torrents have changed"""
+    recently_active = 'recently-active'
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.now = 1000
+        patcher = patch('stig.client.aiotransmission.api_torrent.time.time', lambda: self.now)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.torrents = {i: {'id': i, 'name': f'T{i}', 'comment': '', 'status': 6} for i in (1, 2, 3)}
+        self.active = set()
+        self.removed = []
+        self.on_request = lambda: None
+        self.daemon.response = self.respond
+        self.daemon.requests.clear()
+
+    async def respond(self, request):
+        rq = await request.json()
+        args = rq.get('params', rq.get('arguments'))
+        self.on_request()
+        if rq['method'] not in ('torrent-get', 'torrent_get'):
+            result = {}
+        elif args.get('ids') == self.recently_active:
+            result = {'torrents': [self.torrents[i] for i in sorted(self.active)],
+                      'removed': self.removed}
+        else:
+            ids = args.get('ids', tuple(self.torrents))
+            result = {'torrents': [self.torrents[i] for i in ids]}
+        return rsrc.web.json_response(rsrc.response_success_jsonrpc(result) if self.jsonrpc
+                                      else rsrc.response_success(result))
+
+    async def poll(self, *args, keys=('name', 'comment'), **kwargs):
+        """Return ({id: name}, [requested IDs])"""
+        self.daemon.requests.clear()
+        response = await self.api.torrents(*args, keys=keys, incremental=True, **kwargs)
+        ids = [rq.get('params', rq.get('arguments')).get('ids', 'all')
+               for rq in self.daemon.requests]
+        return {t['id']: t['name'] for t in response.torrents}, ids
+
+    async def test_only_first_request_is_for_all_torrents(self):
+        everything = {1: 'T1', 2: 'T2', 3: 'T3'}
+        self.assertEqual(await self.poll(), (everything, ['all']))
+        self.assertEqual(await self.poll(), (everything, [self.recently_active]))
+
+    async def test_changed_added_and_removed_torrents(self):
+        await self.poll()
+        self.torrents[1]['name'] = 'changed'
+        self.torrents[4] = {'id': 4, 'name': 'added', 'comment': ''}
+        del self.torrents[2]
+        self.active = {1, 4}
+        self.removed = [2, 99]
+        self.assertEqual(await self.poll(), ({1: 'changed', 3: 'T3', 4: 'added'},
+                                             [self.recently_active]))
+
+    async def test_filter_is_applied_to_updated_torrents(self):
+        self.assertEqual(await self.poll('name=foo'), ({}, ['all']))
+        self.torrents[3]['name'] = 'foo'
+        self.active = {3}
+        self.assertEqual(await self.poll('name=foo'), ({3: 'foo'}, [self.recently_active]))
+
+    async def test_new_keys(self):
+        await self.poll(keys=('name',))
+        self.assertEqual((await self.poll())[1], ['all'])
+        self.assertEqual((await self.poll())[1], [self.recently_active])
+        self.assertEqual((await self.poll(keys=('name',)))[1], [self.recently_active])
+
+    async def test_too_much_time_between_requests(self):
+        await self.poll()
+        self.now += RECENTLY_ACTIVE_MAX_AGE
+        self.assertEqual((await self.poll())[1], ['all'])
+
+    async def test_slow_response(self):
+        await self.poll()
+
+        def delay():
+            self.now += RECENTLY_ACTIVE_MAX_AGE
+        self.on_request = delay
+        self.assertEqual((await self.poll())[1], [self.recently_active, 'all'])
+
+    async def test_regular_full_sync(self):
+        await self.poll()
+        requested = []
+        for _ in range(FULL_SYNC_INTERVAL // 10):
+            self.now += 10
+            requested.extend((await self.poll())[1])
+        self.assertEqual(requested, [self.recently_active] * (len(requested) - 1) + ['all'])
+
+    async def test_clearcache(self):
+        await self.poll()
+        self.api.clearcache()
+        self.assertEqual(await self.poll(), ({1: 'T1', 2: 'T2', 3: 'T3'}, ['all']))
+
+    async def test_changing_torrents(self):
+        await self.poll()
+        await self.api._torrent_action(self.rpc.queue_move_top, (1,))
+        self.assertEqual((await self.poll())[1], ['all'])
+
+    async def test_daemon_restart(self):
+        await self.poll()
+        # IDs are reassigned
+        self.torrents = {1: {'id': 1, 'name': 'T3', 'comment': ''}}
+
+        # The first request with the old session ID is refused.  The daemon's ID
+        # is hardcoded, so pretend we had a different one before.
+        self.rpc._headers[rsrc.CSRF_HEADER] = 'old'
+        self.api._syncs = {k: s._replace(session_id='old') for k, s in self.api._syncs.items()}
+        torrents, requested = await self.poll()
+        self.assertEqual(torrents, {1: 'T3'})
+        # Refused, retried with new session ID, full sync
+        self.assertEqual(requested, [self.recently_active, self.recently_active, 'all'])
+
+    async def test_failed_request(self):
+        await self.poll()
+        self.daemon.response = rsrc.response_failure('no')
+        if self.jsonrpc:
+            self.daemon.response = rsrc.response_failure_jsonrpc(1, 'no')
+        response = await self.api.torrents(keys=('name', 'comment'), incremental=True)
+        self.assertEqual((response.success, response.torrents), (False, ()))
+        self.daemon.response = self.respond
+        self.assertEqual((await self.poll())[1], [self.recently_active])
+
+
+class TestIncrementalRequestsOverJSONRPC(TestIncrementalRequests):
+    jsonrpc = True
+    recently_active = 'recently_active'

@@ -12,7 +12,7 @@
 import base64
 import os
 import time
-from collections import abc
+from collections import abc, namedtuple
 from enum import Enum
 from string import hexdigits as HEXDIGITS
 
@@ -60,9 +60,15 @@ class _TorrentCache():
         for tid in removed_tids:
             del tdict[tid]
 
+    def remove(self, tids):
+        """Remove torrents with IDs that are in `tids`, ignoring unknown IDs"""
+        for tid in tids:
+            self._tdict.pop(tid, None)
+
     def get(self, *ids):
         """Return tuple of Torrent objects"""
         if ids:
+            ids = set(ids)
             return tuple(t for tid,t in self._tdict.items() if tid in ids)
         else:
             return tuple(self._tdict.values())
@@ -74,6 +80,23 @@ class _TorrentCache():
         tlist = ', '.join('#' + str(tid) for tid in self._tdict)
         return '<{cls} {tlist}>'.format(cls=type(self).__name__,
                                         tlist=tlist or '(empty)')
+
+
+# The daemon considers torrents "recently active" if they changed during the last
+# 60 seconds.  If our previous request is older than that, we have missed
+# changes.  Leave some headroom for slow responses and the daemon's clock, which
+# only has a resolution of 1 second.
+RECENTLY_ACTIVE_MAX_AGE = 50
+
+# Not every change makes a torrent "recently active", e.g. queue position, rate
+# limits, tracker errors and scrape results don't.  Request all torrents every
+# once in a while to pick those up.
+FULL_SYNC_INTERVAL = 120
+
+# full_at:    When all torrents were requested
+# synced_at:  When all or only recently active torrents were requested
+# session_id: TransmissionRPC.session_id at the time
+_Sync = namedtuple('_Sync', ('full_at', 'synced_at', 'session_id'))
 
 
 # Oldest 'rpc-version-semver' that understands the 'labels' argument of 'torrent-add'
@@ -97,10 +120,12 @@ class TorrentAPI(TorrentAPIBase):
     def __init__(self, rpc):
         self.rpc = rpc
         self._tcache = _TorrentCache()
+        self._syncs = {}  # Map sets of RPC fields to _Sync objects
 
     def clearcache(self):
         """Remove all torrents from cache"""
         self._tcache.purge(existing_tids=())
+        self._syncs.clear()
 
     async def _daemon_supports(self, semver):
         """
@@ -306,6 +331,79 @@ class TorrentAPI(TorrentAPIBase):
             log.debug('Requested %d torrents in %.3fms', len(raw_tlist), (time() - start) * 1e3)
             return Response(success=True, raw_torrents=raw_tlist)
 
+    def _can_sync_incrementally(self, sync):
+        now = time.time()
+        # Negative ages mean the clock was changed
+        return (sync is not None
+                and sync.session_id == self.rpc.session_id
+                and 0 <= now - sync.synced_at < RECENTLY_ACTIVE_MAX_AGE
+                and 0 <= now - sync.full_at < FULL_SYNC_INTERVAL)
+
+    async def _sync_torrents(self, fields):
+        """
+        Bring `fields` of all cached torrents up to date
+
+        Request only recently active torrents if that is enough, otherwise
+        request all torrents.
+
+        Return a Response object with only 'success' and 'errors' set.
+        """
+        key = frozenset(fields)
+        sync = self._syncs.get(key)
+
+        if self._can_sync_incrementally(sync):
+            started = time.time()
+            try:
+                result = await self.rpc.torrent_get(fields=fields, ids='recently-active')
+            except ClientError as e:
+                return Response(success=False, errors=(str(e),))
+
+            # While we were waiting for the response, the daemon may have been
+            # restarted, `sync` may have been invalidated or become too old.
+            if (isinstance(result, dict) and 'removed' in result
+                    and self._syncs.get(key) is sync
+                    and self._can_sync_incrementally(sync)):
+                self._tcache.update(result['torrents'])
+                self._tcache.remove(result['removed'])
+                self._syncs[key] = sync._replace(synced_at=started)
+                log.debug('Updated %d recently active torrents, removed %d',
+                          len(result['torrents']), len(result['removed']))
+                return Response(success=True)
+            log.debug('Recently active torrents are not sufficient - requesting all torrents')
+
+        started = time.time()
+        response = await self._request_torrents(fields)
+        if response.success:
+            # Forget about fields nobody is interested in anymore
+            self._syncs = {k: s for k,s in self._syncs.items()
+                           if self._can_sync_incrementally(s)}
+            self._syncs[key] = _Sync(full_at=started, synced_at=started,
+                                     session_id=self.rpc.session_id)
+        return Response(success=response.success, errors=response.errors)
+
+    async def _get_torrents_incrementally(self, keys, tfilter=None):
+        """
+        Same as `_get_torrents_by_filter`, but avoid requesting unchanged torrents
+
+        Filters are applied to the cache, so this makes only one request for the
+        combined keys of `keys` and `tfilter`.
+        """
+        if isinstance(tfilter, str):
+            tfilter = TorrentFilter(tfilter)
+        keys = ('ALL',) if keys == 'ALL' else tuple(keys)
+        if tfilter is not None:
+            keys += tuple(tfilter.needed_keys)
+
+        response = await self._sync_torrents(TorrentFields(*keys))
+        if not response.success:
+            return Response(success=False, torrents=(), errors=response.errors)
+
+        tlist = self._tcache.get()
+        if tfilter is None:
+            return Response(success=True, torrents=tlist)
+        else:
+            return self._make_filter_response(tfilter, tuple(tfilter.apply(tlist)))
+
     def _get_torrents_from_cache(self, ids):
         """
         Get torrents from internal cache without making a request
@@ -325,7 +423,7 @@ class TorrentAPI(TorrentAPIBase):
             tlist = self._tcache.get(*ids)
 
             # Provide error for requested IDs that don't exist
-            existing_ids = tuple(t['id'] for t in tlist)
+            existing_ids = set(t['id'] for t in tlist)
             for tid in ids:
                 if tid not in existing_ids:
                     errors.append('No torrent with ID: %d' % tid)
@@ -409,16 +507,20 @@ class TorrentAPI(TorrentAPIBase):
                     else:
                         tlist = tuple(response.torrents)
 
-            success = len(tlist) > 0
-            msgs = errors = ()
-            if not success:
-                errors = ('No matching torrents: %s' % (tfilter,),)
-            else:
-                msgs = ('Found %d %s torrent%s' %
-                        (len(tlist), tfilter, '' if len(tlist) == 1 else 's'),)
-            return Response(success=success, torrents=tlist, msgs=msgs, errors=errors)
+            return self._make_filter_response(tfilter, tlist)
 
-    async def torrents(self, torrents=None, keys='ALL', from_cache=False):
+    @staticmethod
+    def _make_filter_response(tfilter, tlist):
+        success = len(tlist) > 0
+        msgs = errors = ()
+        if not success:
+            errors = ('No matching torrents: %s' % (tfilter,),)
+        else:
+            msgs = ('Found %d %s torrent%s' %
+                    (len(tlist), tfilter, '' if len(tlist) == 1 else 's'),)
+        return Response(success=success, torrents=tlist, msgs=msgs, errors=errors)
+
+    async def torrents(self, torrents=None, keys='ALL', from_cache=False, incremental=False):
         """
         Get torrents
 
@@ -426,6 +528,11 @@ class TorrentAPI(TorrentAPIBase):
                     representation) or None for all torrents
         keys:       tuple of Torrent keys to fetch or 'ALL' for all torrents
         from_cache: Whether to try to get the torrents from a previous request
+        incremental: Whether to request only torrents that changed since the
+                    previous incremental call with the same keys if possible.
+                    This is meant for polling.  Some values, e.g. tracker
+                    errors, may be up to FULL_SYNC_INTERVAL seconds old.
+                    Ignored if `torrents` is a sequence of IDs.
 
         Return Response with the following properties:
             torrents: Tuple of Torrent objects with requested torrents
@@ -433,7 +540,9 @@ class TorrentAPI(TorrentAPIBase):
             msgs:     List of info messages
             errors:   List of error messages
         """
-        if torrents is None:
+        if incremental and (torrents is None or isinstance(torrents, (str, TorrentFilter))):
+            return await self._get_torrents_incrementally(keys, tfilter=torrents)
+        elif torrents is None:
             return await self._get_torrents_by_ids(keys, from_cache=from_cache)
         elif isinstance(torrents, (str, TorrentFilter)):
             return await self._get_torrents_by_filter(keys, tfilter=torrents,
@@ -514,6 +623,10 @@ class TorrentAPI(TorrentAPIBase):
                 return Response(success=False, torrents=(), msgs=msgs, errors=errors)
             else:
                 return Response(success=True, torrents=tuple(tlist), msgs=msgs, errors=errors)
+            finally:
+                # Changed settings don't necessarily make a torrent "recently
+                # active" and moving one torrent in the queue affects others.
+                self._syncs.clear()
 
     async def stop(self, torrents):
         """
