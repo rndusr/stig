@@ -576,11 +576,6 @@ class _NumberBase(UsertypeMixin):
         except TypeError:
             raise ValueError('Not a %s' % cls.typename)
 
-        if hide_unit:
-            self._str = lambda: self.without_unit
-        else:
-            self._str = lambda: self.with_unit
-
         if prefix == 'binary':
             self._prefixes = self._prefixes_binary
         elif prefix == 'metric':
@@ -601,7 +596,7 @@ class _NumberBase(UsertypeMixin):
         return '<NUMBER>[%s]' % '|'.join(prefixes)
 
     def __str__(self):
-        return self._str()
+        return self.without_unit if self._args['hide_unit'] else self.with_unit
 
     @property
     def with_unit(self):
