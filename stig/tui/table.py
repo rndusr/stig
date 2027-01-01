@@ -37,12 +37,8 @@ class Table():
         self._members = {}
         self.columns = columns
 
-    def register(self, member_id):
-        """Add a new row
-
-        Create a new Group(cls=Columns) object and fill it with enabled column
-        cells which can then be retrieved with `get_row(member_id)`.
-        """
+    def _create_row(self):
+        """Create a new Group(cls=Columns) object and fill it with enabled column cells"""
         member = Group(cls=urwid.Columns, dividechars=1)
         for colname in self._enabled_columns:
             cellcls = self._colspecs[colname]
@@ -50,11 +46,30 @@ class Table():
             if member.exists(colname):
                 member.remove(colname)
             member.add(colname, cellwidget, options=cellcls.width, removable=True)
-        self._members[member_id] = member
+        return member
 
     def get_row(self, member_id):
-        """Return a row, i.e. a Group(cls=Columns) object created by register()"""
+        """Return a row, i.e. a Group(cls=Columns) object, and create it if necessary"""
+        if member_id not in self._members:
+            self._members[member_id] = self._create_row()
         return self._members[member_id]
+
+    def __len__(self):
+        """Number of existing rows"""
+        return len(self._members)
+
+    @property
+    def ids(self):
+        """IDs of existing rows"""
+        return tuple(self._members)
+
+    def remove(self, member_id):
+        """Remove row if it exists"""
+        if member_id in self._members:
+            # urwid's container widgets and their `contents` reference each
+            # other.  If we don't remove the cells, they aren't freed until the
+            # garbage collector looks for reference cycles.
+            self._members.pop(member_id).clear()
 
     @property
     def headers(self):

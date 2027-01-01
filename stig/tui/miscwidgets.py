@@ -388,14 +388,16 @@ class AvailableDiskSpaceWidget(urwid.WidgetWrap):
 
 class MarkedItemsWidget(urwid.WidgetWrap):
     def __init__(self):
-        self._text = urwid.Text(('bottombar', ' '))
+        self._count = 0
+        self._text = urwid.Text(('bottombar', EMPTY_TEXT))
         super().__init__(self._text)
 
     def update(self, count):
-        if count > 0:
-            new_text = ('bottombar.marked', ' %d marked ' % count)
-        else:
-            new_text = ('bottombar', EMPTY_TEXT)
-
-        if new_text != self._text.text:
-            self._text.set_text(new_text)
+        # This is called when a list is rendered and set_text() always
+        # invalidates, even if the text doesn't change.
+        if count != self._count:
+            self._count = count
+            if count > 0:
+                self._text.set_text(('bottombar.marked', ' %d marked ' % count))
+            else:
+                self._text.set_text(('bottombar', EMPTY_TEXT))

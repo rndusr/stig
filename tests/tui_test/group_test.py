@@ -170,6 +170,33 @@ class TestGroup(unittest.TestCase):
         self.assertEqual(self.grp.names, ['one', 'two'])
         self.assert_render_text('Widget one', 'Widget two')
 
+    def test_clear(self):
+        # Unremovable items are not removed
+        self.grp.add(name='x', widget=urwid.Text('Widget x'), removable=True, position=1)
+        self.grp.clear()
+        self.assertEqual(self.grp.names, ['one', 'two'])
+        self.assert_render_text('Widget one', 'Widget two')
+
+        # All items are removable
+        grp = self.grp = Group(cls=urwid.Pile)
+        for name in ('foo', 'bar'):
+            grp.add(name=name, widget=urwid.Text(name), removable=True)
+        grp.clear()
+        self.assertEqual(grp.names, [])
+        self.assertFalse(grp.exists('foo'))
+        self.assertEqual(len(grp._main.contents), 0)
+        grp.add(name='foo', widget=urwid.Text('new foo'), removable=True)
+        self.assertEqual(grp.names, ['foo'])
+        self.assert_render_text('new foo')
+
+    def test_add_focuses_selectable_widget(self):
+        self.grp.add(name='x', widget=urwid.Edit('x'))
+        self.assertEqual(self.grp.focus_name, 'x')
+        self.grp.add(name='y', widget=urwid.Edit('y'), position='start')
+        self.assertEqual(self.grp.focus_name, 'y')
+        self.grp.add(name='z', widget=urwid.Text('z'), position='start')
+        self.assertEqual(self.grp.focus_name, 'y')
+
     def test_replace(self):
         self.grp.replace('one', urwid.Text('1'))
         self.assertEqual(self.grp.names, ['one', 'two'])

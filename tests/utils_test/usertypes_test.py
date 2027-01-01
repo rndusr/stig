@@ -1,3 +1,4 @@
+import gc
 import os
 import unittest
 from contextlib import contextmanager
@@ -613,6 +614,18 @@ class TestFloat(_TestBase):
         self.assertEqual(c.unit, 'B')
         self.assertEqual(c.prefix, 'metric')
         self.assertEqual(str(c), '11.3kB')
+
+    def test_numbers_are_not_in_reference_cycles(self):
+        # There can be 100,000s of numbers and the garbage collector is slow
+        gc.collect()
+        gc.disable()
+        try:
+            for hide_unit in (True, False):
+                str(Float(1e6, unit='f', hide_unit=hide_unit))
+            self.assertEqual(gc.collect(), 0)
+        finally:
+            gc.enable()
+
 
 class TestInt(_TestBase):
     def test_rounding(self):

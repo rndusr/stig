@@ -11,6 +11,7 @@
 
 import asyncio
 import functools
+import gc
 
 import urwid
 
@@ -32,6 +33,13 @@ def run(command_runner):
     # Don't catch theme.ParserError - a broken default theme should make us
     # croak obviously and horribly
     tuiobjects.theme.init(objects.localcfg.default('tui.theme'), tuiobjects.urwidscreen)
+
+    # By default, Python looks for reference cycles after creating 2000 objects.
+    # Drawing the screen creates more than that, and most of them are freed
+    # immediately.  But every now and then we have to wait until all objects are
+    # checked, which takes very long if there are thousands of torrents.
+    # There are very few reference cycles, so it's fine to do this less often.
+    gc.set_threshold(50_000, 10, 2)
 
     # Load tui-specific hooks before commands run (commands may trigger hooks)
     from . import hooks  # noqa

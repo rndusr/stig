@@ -10,6 +10,8 @@
 # http://www.gnu.org/licenses/gpl-3.0.txt
 
 import collections
+import functools
+import operator
 
 import urwid
 from urwid import ScrollBar
@@ -17,6 +19,9 @@ from urwid import ScrollBar
 from ..main import redraw_screen
 from ..table import ColumnHeaderWidget, Table
 from ..tuiobjects import bottombar
+
+from ...logging import make_logger  # isort:skip
+log = make_logger(__name__)
 
 
 class Style():
@@ -109,8 +114,15 @@ class CellWidgetBase(urwid.WidgetWrap):
             cls.header.base_widget.right = str(right)
 
 
-class ItemWidgetBase(urwid.WidgetWrap):
-    """Base class for items in Torrent/File/Peer/... lists"""
+class ItemWidgetBase(urwid.delegate_to_widget_mixin('_row')):
+    """
+    Base class for items in Torrent/File/Peer/... lists
+
+    Lists can have thousands of items, but only a few of them fit on the screen.
+    Creating and updating cell widgets is expensive, so we don't do that until
+    urwid wants to know something about the actual widget, which only happens if
+    it is (about to become) visible.
+    """
 
     # Derived classes must set these class attributes; lists with unfocusable
     # items (e.g. peer lists) don't have to set palette_focused and
@@ -119,28 +131,61 @@ class ItemWidgetBase(urwid.WidgetWrap):
     palette_unfocused = NotImplemented
     palette_focused   = NotImplemented
 
-    def __init__(self, data, cells):
-        self._data = data    # Info of torrent/tracker/file/peer/... as mapping
-        self._cells = cells  # Group instance that combines widgets horizontally
-
-        # Create focusable or unfocusable item widget
-        if self.columns_focus_map is not NotImplemented:
-            item_widget = urwid.AttrMap(
-                urwid.AttrMap(cells, attr_map=None, focus_map=self.columns_focus_map),
-                self.palette_unfocused, self.palette_focused
-            )
-        else:
-            item_widget = urwid.AttrMap(cells, self.palette_unfocused)
-        urwid.WidgetWrap.__init__(self, item_widget)
-
-        # Initialize cell widgets
-        self.update(data)
+    def __init__(self, data, make_cells):
+        """
+        data: Info of torrent/tracker/file/peer/... as mapping
+        make_cells: Callable that returns a Group instance that combines cell
+                    widgets horizontally
+        """
+        super().__init__()
+        self._data = data
+        self._make_cells = make_cells
+        self._cells_widget = None
+        self._row_widget = None
+        self._is_outdated = True
+        self._is_marked = False
 
     def update(self, data):
-        for widget in self._cells.widgets:
-            if hasattr(widget, 'update'):
-                widget.update(data)
         self._data = data
+        self._is_outdated = True
+        # Drop cached canvas so urwid asks for the updated widget
+        self._invalidate()
+
+    @property
+    def _cells(self):
+        """Group of up-to-date cell widgets"""
+        if self._cells_widget is None:
+            self._cells_widget = self._make_cells()
+
+        if self._is_outdated:
+            self._is_outdated = False
+            for widget in self._cells_widget.widgets:
+                if hasattr(widget, 'update'):
+                    widget.update(self._data)
+            self._update_marked_cell()
+
+        return self._cells_widget
+
+    def forget_cells(self):
+        """Free resources until this item becomes visible again"""
+        self._cells_widget = None
+        self._row_widget = None
+        self._is_outdated = True
+
+    @property
+    def _row(self):
+        """The actual widget that is displayed"""
+        cells = self._cells
+        if self._row_widget is None:
+            # Create focusable or unfocusable item widget
+            if self.columns_focus_map is not NotImplemented:
+                self._row_widget = urwid.AttrMap(
+                    urwid.AttrMap(cells, attr_map=None, focus_map=self.columns_focus_map),
+                    self.palette_unfocused, self.palette_focused
+                )
+            else:
+                self._row_widget = urwid.AttrMap(cells, self.palette_unfocused)
+        return self._row_widget
 
     @property
     def id(self):
@@ -155,15 +200,17 @@ class ItemWidgetBase(urwid.WidgetWrap):
     @property
     def is_marked(self):
         """Whether this item has been marked by the user"""
-        if self._cells.exists('marked'):
-            return self._cells.marked.is_marked
-        else:
-            return False
+        return self._is_marked
 
     @is_marked.setter
     def is_marked(self, is_marked):
-        if self._cells.exists('marked'):
-            self._cells.marked.is_marked = bool(is_marked)
+        self._is_marked = bool(is_marked)
+        if self._cells_widget is not None:
+            self._update_marked_cell()
+
+    def _update_marked_cell(self):
+        if self._cells_widget.exists('marked'):
+            self._cells_widget.marked.is_marked = self._is_marked
 
 
 class ListWidgetBase(urwid.WidgetWrap):
@@ -175,6 +222,10 @@ class ListWidgetBase(urwid.WidgetWrap):
     keymap_context  = NotImplemented
     palette_name    = NotImplemented
     focusable_items = False
+
+    # Remove cell widgets of invisible items if there are more than this many (or
+    # 3 screens if that is more)
+    max_rows = 200
 
     def __init__(self, srvapi, keymap, columns=None, sort=None, title=None):
         self._srvapi = srvapi
@@ -188,14 +239,15 @@ class ListWidgetBase(urwid.WidgetWrap):
         self._data_dict = None
         self._marked = set()
 
-        self._existing_widgets = set()
-        self._hidden_widgets = set()
+        self._items = {}  # Map item IDs to ItemWidgetBase instances, including hidden ones
+        self._must_arrange_items = False
 
         self._sort = sort
         self._sort_orig = sort
 
         self._title_name = title
         self.title_updater = None
+        self._displayed_title = None
 
         self._table = Table(**self.tuicolumns)
         self._table.columns = columns or ()
@@ -225,107 +277,137 @@ class ListWidgetBase(urwid.WidgetWrap):
 
     @redraw_screen
     def _invalidate(self):
-        if self.title_updater is not None:
-            # First argument can be cropped if too long, second argument is fixed
-            self.title_updater(self.title, ' [%d]' % self.count)
+        """
+        Update, filter and sort items the next time this list is rendered
+
+        This must be called if anything changes that affects which items are
+        listed or their order.  It is not called if only the appearance of some
+        child widget changes, e.g. when the user moves the focus.
+        """
+        self._must_arrange_items = True
+        # Unless we've been rendered, we don't know how many items are hidden
+        if self.secondary_filter is None:
+            self._update_title()
         super()._invalidate()
 
+    def _update_title(self):
+        # First argument can be cropped if too long, second argument is fixed
+        title = (self.title, ' [%d]' % self.count)
+        if self.title_updater is not None and title != self._displayed_title:
+            self._displayed_title = title
+            self._run_title_updater(*title)
+
+    # If the title changes while we are rendered, the tab bar is already drawn
+    @redraw_screen
+    def _run_title_updater(self, *title):
+        self.title_updater(*title)
+
     def render(self, size, focus=False):
-        # Remember focused item widget in case items get added or removed
-        focusedw = self.focused_widget
-
+        # NOTE: This is called every time the focus moves, so don't do anything
+        #       here that takes longer if there are more items.
         if self._data_dict is not None:
-            self._update_existing_widgets(self._data_dict)
+            self._update_items(self._data_dict)
             self._data_dict = None
+            self._must_arrange_items = True
 
-        self._hide_or_unhide_widgets()
-        self._sort_widgets()
-
-        # Ensure focus doesn't change when items get added or removed
-        if focusedw is not None and self.focused_widget is not None and \
-           focusedw.id != self.focused_widget.id:
-            focused_id = focusedw.id
-            for i,w in enumerate(self._listbox.body):
-                if w.id == focused_id:
-                    self._listbox.focus_position = i
-                    break
+        if self._must_arrange_items:
+            self._must_arrange_items = False
+            self._arrange_items()
 
         # Update number of marked items in this list
         bottombar.marked.update(len(self._marked))
+
+        self._forget_invisible_cells(maxrow=size[1])
 
         # focus=True because we always want to highlight the focused item, for
         # example when the CLI is open
         return super().render(size, focus=True)
 
-    def _update_existing_widgets(self, data_dict):
-        existing_widgets = self._existing_widgets
-        dead_widgets = []
+    def _forget_invisible_cells(self, maxrow):
+        """
+        Remove cell widgets that are more than one screen away from the focus
 
-        for w in existing_widgets:  # w = *ItemWidget instance
-            id = w.id
-            try:
-                # Update existing *ItemWidget instances with new data
-                w.update(data_dict[id])
-                del data_dict[id]
-            except KeyError:
-                # Item no longer exists in data_dict anymore
-                dead_widgets.append(w)
+        Every cell consists of many objects that Python's garbage collector must
+        look at regularly.  After scrolling through a list with thousands of
+        items, that can freeze the TUI for more than a second.
+        """
+        if len(self._table) > max(self.max_rows, 3 * maxrow):
+            walker = self._listbox.body
+            focus = walker.focus or 0
+            nearby = {w.id for w in walker[max(0, focus - maxrow):focus + maxrow + 1]}
+            for id in self._table.ids:
+                if id not in nearby:
+                    self._items[id].forget_cells()
+                    self._table.remove(id)
 
-        # Remove dead *ItemWidget instances
+    def _update_items(self, data_dict):
+        """Create, update and remove item widgets so they match `data_dict`"""
+        items = self._items
+
+        for id in tuple(items):
+            if id not in data_dict:
+                # self._marked may have a reference, too
+                self._marked.discard(items.pop(id))
+                self._table.remove(id)
+
+        for id,data in data_dict.items():
+            if id in items:
+                items[id].update(data)
+            else:
+                items[id] = self._ListItemClass(data, functools.partial(self._table.get_row, id))
+
+    def _arrange_items(self):
+        """Filter and sort item widgets"""
+        # urwid's list walkers look for the new focus and announce a change
+        # every time they are modified, and finding an item in them is slow.
+        # Do everything with normal lists and sets and modify the walker once.
         walker = self._listbox.body
-        marked = self._marked
-        for w in dead_widgets:
-            if w in walker:
-                walker.remove(w)
-            existing_widgets.remove(w)
-            marked.discard(w)  # self._marked may have a reference too
+        items = self._items.values()
 
-        # Any items that haven't been used to update an existing *ItemWidget instance are new
-        if data_dict:
-            table = self._table
-            ListItemClass = self._ListItemClass
-            for data_id,data in data_dict.items():
-                table.register(data_id)
-                row = table.get_row(data_id)
-                existing_widgets.add(ListItemClass(data, row))
+        # Keys may be missing when adding a new filter or sort order that needs
+        # previously unneeded keys (e.g. "started" needs "time-started", which
+        # is normally not used).  The new request is already registered in
+        # client.trequestpool and we are called again when the response with the
+        # new keys arrives.
+        try:
+            hidden = set(self._limit_items(items))
+        except KeyError as e:
+            log.debug('Cannot filter items yet because of missing key: %r', e)
+            hidden = set(items).difference(walker)
 
-    def _sort_widgets(self):
-        walker = self._listbox.body
+        visible = {w for w in items if w not in hidden}
+        remaining = [w for w in walker if w in visible]
+        added = visible.difference(remaining)
+        arranged = remaining + [w for w in items if w in added]
         if self._sort is not None:
             try:
-                self._sort.apply(walker,
-                                 item_getter=lambda w: w.data,
-                                 inplace=True)
-            except KeyError:
-                # This happens when adding a new sort order that needs
-                # previously unneeded keys (e.g. "started" needs "time-started",
-                # which is normally not used).  The new request is correctly
-                # registered in client.trequestpool, but when the async RPC
-                # request is made, the asyncio loop yields control to the TUI,
-                # which redraws (i.e. sorts) the list with the old widget.data.
-                # (I couldn't figure out why this redraw happens.)  Ignoring the
-                # KeyError fixes this because as soon as the RPC response gets
-                # through, a new redraw is issued and the new sort exists.
-                pass
+                arranged = self._sort.apply(arranged, item_getter=operator.attrgetter('data'))
+            except KeyError as e:
+                log.debug('Cannot sort items yet because of missing key: %r', e)
 
-    def _hide_or_unhide_widgets(self):
-        walker = self._listbox.body
-        existing_widgets = self._existing_widgets
-        hidden_ids = tuple(w.id for w in self._limit_items(existing_widgets))
-        for w in existing_widgets:
-            widget_is_visible = w in walker
-            hide_widget = w.id in hidden_ids
-            if hide_widget and widget_is_visible:
-                walker.remove(w)
-                self._hidden_widgets.add(w)
-            elif not hide_widget and not widget_is_visible:
-                walker.append(w)
+        focused_widget = self.focused_widget
+        if focused_widget is not None and len(remaining) < len(walker):
+            # Keep focus on the same item or move it to the next remaining item
+            focus_position = sum(w in visible for w in walker[:walker.focus])
+            walker[:] = remaining
+            if remaining:
+                walker.focus = min(focus_position, len(remaining) - 1)
+            focused_widget = self.focused_widget
 
-        if self.title_updater is not None:
-            self.title_updater(self.title, ' [%d]' % self.count)
+        if arranged != walker:
+            walker[:] = arranged
+            if focused_widget is not None:
+                # Ensure focus doesn't change when items are added or moved
+                if focused_widget is not self.focused_widget:
+                    self._listbox.focus_position = arranged.index(focused_widget)
+            elif self.focusable_items:
+                # The walker was empty and moved the focus behind the new items
+                walker.focus = 0
+
+        self._update_title()
 
     def _limit_items(self, existing_widgets):
-        """Iterate over filtered widgets"""
+        """Iterate over widgets in `existing_widgets` that should be hidden"""
         return ()
 
     def _iterate_items(self, start, reverse):
@@ -370,6 +452,8 @@ class ListWidgetBase(urwid.WidgetWrap):
 
     def clear(self):
         """Remove all list items"""
+        self._data_dict = None
+        self._items.clear()
         self._table.clear()
         self._listbox.body[:] = ()
         self._listbox._invalidate()
@@ -387,6 +471,10 @@ class ListWidgetBase(urwid.WidgetWrap):
     @columns.setter
     def columns(self, columns):
         self._table.columns = columns
+        # Fill new cells
+        for widget in self._items.values():
+            widget.update(widget.data)
+        self._invalidate()
 
     @property
     def sort(self):
@@ -399,6 +487,7 @@ class ListWidgetBase(urwid.WidgetWrap):
             self._sort = self._sort_orig
         else:
             self._sort = sort
+        self._invalidate()
 
     @property
     def count(self):
@@ -476,6 +565,9 @@ class ListWidgetBase(urwid.WidgetWrap):
                 self._marked.add(widget)
             else:
                 self._marked.discard(widget)
+        # Marked items may all be invisible, but their number is displayed.
+        # There's no need to arrange items, so we don't call self._invalidate().
+        super()._invalidate()
 
     def _select_items_for_marking(self, all):
         if self.focused_widget is not None:
